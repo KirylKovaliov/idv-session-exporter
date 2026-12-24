@@ -42,7 +42,7 @@ IDV_API_KEY=... python3 export_not_completed.py --url https://idv.example.com -o
 | `--workflow-id`      | all        | Only this workflow, can be repeated                                |
 | `--older-than-hours` | `24`       | Skip sessions active more recently, `0` counts all of them         |
 | `--include-junk`     | off        | Export sessions without a document too                             |
-| `--batch-size`       | `20`       | Sessions per package, 1 to 100                                     |
+| `--batch-size`       | `10`       | Sessions per package, 1 to 100                                     |
 | `--dry-run`          | off        | Statistics only                                                    |
 | `--insecure`         | off        | Do not verify the TLS certificate                                  |
 
@@ -64,17 +64,32 @@ category and is not exported.
 ```
 output/
 └── 20261224-164000/
-    ├── sessions-0001.idv   # packages of exported sessions
-    ├── sessions-0002.idv
-    ├── sessions.csv        # every session found, with its category and package name
-    └── report.json         # totals and problems
+    ├── Onboarding_6a0f1c2e9b1d4e0012345678/   # one folder per workflow: <name>_<id>
+    │   ├── sessions-0001.idv
+    │   └── sessions-0002.idv
+    ├── KYC_6a0f1c2e9b1d4e0012345679/
+    │   └── sessions-0001.idv
+    ├── unknown/              # sessions of deleted workflows
+    ├── sessions.csv          # every session found, with its category and package path
+    └── report.json           # totals and problems
 ```
 
-`report.json` lists two kinds of problems:
+## How sessions are filtered
+
+The database does the filtering: the script asks the CSV export (`POST /api/sessions/export`) for the ids of all
+`NOT_COMPLETED` sessions, of those with a document, of those with no data and of each workflow. Sessions themselves are
+not downloaded until they are exported, so the statistics take one request per category plus one per workflow. Sessions
+of a deleted workflow are shown as `unknown`.
+
+Some sessions cannot be exported by the server, for example when their workflow version no longer exists, and one such
+session fails the whole request. The script splits a failing request until the bad ones are isolated. They are printed
+and listed in `report.json` under `failed` with the server error, `--dry-run` cannot detect them.
+
+`report.json` also lists two kinds of export problems:
 
 - `notExported`: sessions that did not get into any package.
 - `exportedWithMissingFiles`: sessions whose package lacks some of their files, usually because the storage could not
-  return them.
+  return them. The import of such a package fails as a whole.
 
 Exit code: `0` success, `1` cannot log in or read sessions, `2` some sessions are in one of the two lists above.
 

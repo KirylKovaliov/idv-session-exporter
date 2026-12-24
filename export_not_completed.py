@@ -16,6 +16,7 @@ import getpass
 import io
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -36,12 +37,18 @@ JUNK_NO_DOCUMENT = "junk_no_document"
 
 # The server lists at most 100 sessions per export request and silently drops the rest.
 MAX_BATCH_SIZE = 100
-PAGE_SIZE = 200
+# Workflows read per request, the server accepts less than 1024.
+PAGE_SIZE = 256
 RETRIES = 3
+# One bad session (no workflow, invalid data) makes the server fail a whole export request with one of these statuses.
+BAD_DATA_STATUSES = (400, 500)
+LIST_LIMIT_ERROR = "Limit for export session operation"
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class Client:
@@ -61,15 +68,23 @@ class Client:
         token = json.loads(data)
         self.authorization = f"Bearer {token.get('access_token') or token.get('accessToken')}"
 
-    def post(self, path: str, body: dict, auth: bool = True, timeout: int = 600) -> tuple[bytes, dict]:
-        payload = json.dumps(body).encode()
+    def get(self, path: str) -> bytes:
+        return self.request("GET", path)[0]
+
+    def post(self, path: str, body: dict, auth: bool = True) -> tuple[bytes, dict]:
+        return self.request("POST", path, body, auth)
+
+    def request(
+        self, method: str, path: str, body: dict | None = None, auth: bool = True, timeout: int = 600
+    ) -> tuple[bytes, dict]:
+        payload = None if body is None else json.dumps(body).encode()
         attempt = 0
         relogged = False
         while True:
             headers = {"Content-Type": "application/json"}
             if auth:
                 headers["Authorization"] = self.authorization
-            request = Request(self.url + path, data=payload, headers=headers, method="POST")
+            request = Request(self.url + path, data=payload, headers=headers, method=method)
             try:
                 with urlopen(request, timeout=timeout, context=self.context) as response:
                     return response.read(), {k.lower(): v for k, v in response.headers.items()}
@@ -80,10 +95,10 @@ class Client:
                     continue
                 detail = err.read().decode(errors="replace")[:500]
                 if err.code not in (429, 502, 503, 504) or attempt >= RETRIES:
-                    raise ApiError(f"POST {path} -> HTTP {err.code}: {detail}") from None
+                    raise ApiError(f"{method} {path} -> HTTP {err.code}: {detail}", err.code) from None
             except (URLError, TimeoutError, ConnectionError) as err:
                 if attempt >= RETRIES:
-                    raise ApiError(f"POST {path} failed: {err}") from None
+                    raise ApiError(f"{method} {path} failed: {err}") from None
             attempt += 1
             time.sleep(2**attempt)
 
@@ -93,60 +108,118 @@ def parse_date(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def classify(session: dict) -> str:
-    files = session.get("files") or []
-    cards = session.get("cards") or []
-    if any(f.get("type") == DOCUMENT_FILE_TYPE for f in files) or any(
-        c.get("type") == DOCUMENT_CARD_TYPE for c in cards
-    ):
-        return WITH_DOCUMENT
-    if files or cards or session.get("attachments"):
-        return JUNK_NO_DOCUMENT
-    return JUNK_EMPTY
+def search_body(conditions: list[dict], any_of: list[dict] | None = None) -> dict:
+    groups = [{"op": "$and", "conditions": [{"field": "status", "op": "$eq", "value": NOT_COMPLETED}, *conditions]}]
+    if any_of:
+        groups.append({"op": "$or", "conditions": any_of})
+    return {
+        "filter": {"op": "$and", "groups": groups},
+        "sort": [{"field": "createdAt", "direction": "asc"}],
+    }
+
+
+def list_sessions(
+    client: Client,
+    conditions: list[dict],
+    start: datetime,
+    end: datetime,
+    any_of: list[dict] | None = None,
+) -> dict[str, dict]:
+    """Return {session id: CSV row} of the NOT_COMPLETED sessions that match, filtered by the database.
+
+    The CSV export returns ids and dates only, sessions are not read, so a bad one does not break it.
+    It is limited in size, a period with too many sessions is split in two.
+    """
+    period = [
+        {"field": "createdAt", "op": "$gte", "value": start.strftime("%Y-%m-%dT%H:%M:%S.%f")},
+        {"field": "createdAt", "op": "$lt", "value": end.strftime("%Y-%m-%dT%H:%M:%S.%f")},
+    ]
+    body = {
+        **search_body(conditions + period, any_of),
+        "items": {"fields": ["created_at", "updated_at"], "properties": []},
+    }
+    try:
+        data, _ = client.post("/api/sessions/export", body)
+    except ApiError as err:
+        middle = start + (end - start) / 2
+        if LIST_LIMIT_ERROR not in str(err) or middle in (start, end):
+            raise
+        return {
+            **list_sessions(client, conditions, start, middle, any_of),
+            **list_sessions(client, conditions, middle, end, any_of),
+        }
+    return {row["_id"]: row for row in csv.DictReader(io.StringIO(data.decode("utf-8")))}
+
+
+def list_workflows(client: Client) -> dict[str, str]:
+    """Return {workflow id: name}."""
+    names: dict[str, str] = {}
+    skip = 0
+    while True:
+        query = f"skip={skip}&limit={PAGE_SIZE}&includeBroken=true&extended=false"
+        items = json.loads(client.get(f"/api/workflows?{query}")).get("items") or []
+        if not items:
+            return names
+        names.update({item["id"]: item.get("name") or item["id"] for item in items})
+        skip += len(items)
 
 
 def fetch_sessions(client: Client, workflow_ids: list[str], older_than_hours: float) -> tuple[list[dict], int]:
-    """Return NOT_COMPLETED sessions idle for longer than the threshold, and the number of skipped fresh ones."""
-    conditions = [{"field": "status", "op": "$eq", "value": NOT_COMPLETED}]
-    if workflow_ids:
-        conditions.append({"field": "workflow.id", "op": "$in", "value": workflow_ids})
-    body = {
-        "filter": {"op": "$and", "groups": [{"op": "$and", "conditions": conditions}]},
-        "sort": [{"field": "createdAt", "direction": "asc"}],
-    }
-    threshold = datetime.now(timezone.utc) - timedelta(hours=older_than_hours)
+    """Return NOT_COMPLETED sessions idle for longer than the threshold and the number of skipped fresh ones."""
+    conditions = [{"field": "workflow.id", "op": "$in", "value": workflow_ids}] if workflow_ids else []
+    now = datetime.now(timezone.utc)
+    threshold = now - timedelta(hours=older_than_hours)
+    start, end = datetime(2000, 1, 1), now.replace(tzinfo=None) + timedelta(days=1)
 
-    sessions: dict[str, dict] = {}
-    fresh: set[str] = set()
-    skip = 0
-    while True:
-        data, _ = client.post(f"/api/sessions/search?skip={skip}&limit={PAGE_SIZE}&force=true", body)
-        page = json.loads(data)
-        items = page.get("items") or []
-        if not items:
-            break
-        for item in items:
-            last_activity = item.get("updatedAt") or item.get("createdAt")
-            if older_than_hours > 0 and last_activity and parse_date(last_activity) > threshold:
-                fresh.add(item["id"])
-                continue
-            # Keep only what the report needs, a full session can be large.
-            sessions[item["id"]] = {
-                "id": item["id"],
-                "shortId": item.get("shortId"),
-                "createdAt": item.get("createdAt"),
-                "updatedAt": item.get("updatedAt"),
-                "currentStep": item.get("currentStep"),
-                "workflowId": (item.get("workflow") or {}).get("id"),
-                "workflowName": (item.get("workflow") or {}).get("name"),
-                "category": classify(item),
-                "files": len(item.get("files") or []) + len(item.get("attachments") or []),
+    print("Counting sessions on the server...", file=sys.stderr)
+    found = list_sessions(client, conditions, start, end)
+    with_document = list_sessions(
+        client,
+        conditions,
+        start,
+        end,
+        any_of=[
+            {"field": "files.type", "op": "$eq", "value": DOCUMENT_FILE_TYPE},
+            {"field": "cards.type", "op": "$eq", "value": DOCUMENT_CARD_TYPE},
+        ],
+    )
+    empty = list_sessions(
+        client,
+        conditions + [{"field": "files.0", "op": "$nexists"}, {"field": "cards.0", "op": "$nexists"}],
+        start,
+        end,
+    )
+
+    names = list_workflows(client)
+    workflow_of: dict[str, str] = {}
+    for workflow_id in workflow_ids or list(names):
+        only = [{"field": "workflow.id", "op": "$eq", "value": workflow_id}]
+        workflow_of.update(dict.fromkeys(list_sessions(client, only, start, end), workflow_id))
+
+    sessions: list[dict] = []
+    fresh = 0
+    for session_id, row in found.items():
+        last_activity = row.get("field_updated_at") or row["field_created_at"]
+        if older_than_hours > 0 and parse_date(last_activity) > threshold:
+            fresh += 1
+            continue
+        if session_id in with_document:
+            category = WITH_DOCUMENT
+        else:
+            category = JUNK_EMPTY if session_id in empty else JUNK_NO_DOCUMENT
+        workflow_id = workflow_of.get(session_id)
+        sessions.append(
+            {
+                "id": session_id,
+                "createdAt": row["field_created_at"],
+                "updatedAt": row.get("field_updated_at"),
+                "workflowId": workflow_id,
+                "workflowName": names.get(workflow_id) if workflow_id else None,
+                "category": category,
                 "package": None,
             }
-        skip += len(items)
-        print(f"\rRead {skip} of {page.get('count', '?')} sessions", end="", file=sys.stderr, flush=True)
-    print(file=sys.stderr)
-    return list(sessions.values()), len(fresh)
+        )
+    return sessions, fresh
 
 
 def print_statistics(sessions: list[dict], fresh: int, older_than_hours: float) -> None:
@@ -165,15 +238,21 @@ def print_statistics(sessions: list[dict], fresh: int, older_than_hours: float) 
     if fresh:
         print(f"  Not counted: {fresh} sessions active in the last {older_than_hours:g} h")
 
+    # Grouped by id: different workflows may have the same name.
     by_workflow: dict[str, Counter] = {}
+    names: dict[str, str] = {}
     for session in sessions:
-        name = session["workflowName"] or session["workflowId"] or "unknown"
-        by_workflow.setdefault(name, Counter())[session["category"]] += 1
+        workflow_id = session["workflowId"] or "unknown"
+        names[workflow_id] = session["workflowName"] or "unknown"
+        by_workflow.setdefault(workflow_id, Counter())[session["category"]] += 1
     if by_workflow:
-        print(f"\n  {'Workflow':<40} {'total':>8} {'document':>9} {'junk':>8}")
-        for name, counts in sorted(by_workflow.items(), key=lambda item: -sum(item[1].values())):
+        width = max(len("Workflow ID"), *(len(workflow_id) for workflow_id in by_workflow))
+        print(f"\n  {'Workflow ID':<{width}} {'Workflow':<40} {'total':>8} {'document':>9} {'junk':>8}")
+        for workflow_id, counts in sorted(by_workflow.items(), key=lambda item: -sum(item[1].values())):
             total = sum(counts.values())
-            print(f"  {name[:40]:<40} {total:>8} {counts[WITH_DOCUMENT]:>9} {total - counts[WITH_DOCUMENT]:>8}")
+            junk = total - counts[WITH_DOCUMENT]
+            name = names[workflow_id][:40]
+            print(f"  {workflow_id:<{width}} {name:<40} {total:>8} {counts[WITH_DOCUMENT]:>9} {junk:>8}")
 
 
 def inspect_package(data: bytes, requested: list[str]) -> tuple[set[str], list[str]]:
@@ -194,37 +273,67 @@ def inspect_package(data: bytes, requested: list[str]) -> tuple[set[str], list[s
     return exported & set(requested), incomplete
 
 
-def export_packages(client: Client, sessions: list[dict], run_dir: Path, batch_size: int) -> tuple[list, list]:
+def workflow_folder(session: dict) -> str:
+    """Folder name of a workflow: its name for people, its id to keep namesakes apart."""
+    if not session["workflowId"]:
+        return "unknown"
+    # The name comes from the server, it must not be able to leave the output directory.
+    name = re.sub(r"[^\w.-]+", "_", session["workflowName"] or "").strip("._")[:60]
+    return f"{name}_{session['workflowId']}" if name else session["workflowId"]
+
+
+def export_packages(client: Client, sessions: list[dict], run_dir: Path, batch_size: int) -> tuple[list, list, list]:
+    """Export the sessions, return the ids not exported, the ones with missing files and the bad ones."""
     missing: list[str] = []
     incomplete: list[str] = []
-    batches = [sessions[i : i + batch_size] for i in range(0, len(sessions), batch_size)]
-    for number, batch in enumerate(batches, start=1):
-        ids = [s["id"] for s in batch]  # never empty: an empty list would export every session
-        name = f"sessions-{number:04d}.idv"
+    broken: list[dict] = []
+    by_id = {s["id"]: s for s in sessions}
+    folders: dict[str, list[str]] = {}
+    for session in sessions:
+        folders.setdefault(workflow_folder(session), []).append(session["id"])
+    queue = [
+        (folder, ids[i : i + batch_size])
+        for folder, ids in folders.items()
+        for i in range(0, len(ids), batch_size)
+    ]
+    queue.reverse()
+    numbers: Counter = Counter()
+    while queue:
+        folder, ids = queue.pop()  # ids are never empty: an empty list would export every session
         try:
             data, headers = client.post("/api/v1/export", {"items": [{"type": "sessions", "ids": ids}]})
             if "export-password" in headers:
                 raise ApiError("The server encrypts exports (newer than 3.10), this script does not support that")
-            exported, broken = inspect_package(data, ids)
+            exported, without_files = inspect_package(data, ids)
         except (ApiError, zipfile.BadZipFile, KeyError) as err:
-            print(f"  [{number}/{len(batches)}] FAILED: {err}", file=sys.stderr)
+            if isinstance(err, ApiError) and err.status in BAD_DATA_STATUSES:
+                if len(ids) > 1:  # split until the bad sessions are isolated
+                    middle = len(ids) // 2
+                    queue += [(folder, ids[middle:]), (folder, ids[:middle])]
+                    continue
+                broken.append({"id": ids[0], "error": str(err)})
+            print(f"  FAILED {len(ids)} sessions: {err}", file=sys.stderr)
             missing.extend(ids)
             continue
 
+        numbers[folder] += 1
+        name = f"{folder}/sessions-{numbers[folder]:04d}.idv"
+        (run_dir / folder).mkdir(exist_ok=True)
         partial = run_dir / f"{name}.part"
         partial.write_bytes(data)
         partial.replace(run_dir / name)
-        for session in batch:
-            if session["id"] in exported:
-                session["package"] = name
+        for session_id in exported:
+            by_id[session_id]["package"] = name
         missing.extend(i for i in ids if i not in exported)
-        incomplete.extend(broken)
-        print(f"  [{number}/{len(batches)}] {name}: {len(exported)} sessions, {len(data) / 1024 / 1024:.1f} MB")
-    return missing, incomplete
+        incomplete.extend(without_files)
+        print(f"  {name}: {len(exported)} sessions, {len(data) / 1024 / 1024:.1f} MB")
+    return missing, incomplete, broken
 
 
-def write_report(run_dir: Path, sessions: list[dict], fresh: int, missing: list, incomplete: list) -> None:
-    columns = list(sessions[0].keys())
+def write_report(
+    run_dir: Path, sessions: list[dict], fresh: int, broken: list, missing: list, incomplete: list
+) -> None:
+    columns = list(sessions[0].keys()) if sessions else []
     with open(run_dir / "sessions.csv", "w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=columns)
         writer.writeheader()
@@ -234,6 +343,7 @@ def write_report(run_dir: Path, sessions: list[dict], fresh: int, missing: list,
         "total": len(sessions),
         "byCategory": Counter(s["category"] for s in sessions),
         "skippedActive": fresh,
+        "failed": broken,
         "notExported": missing,
         "exportedWithMissingFiles": incomplete,
     }
@@ -255,7 +365,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip sessions active more recently, they may still be in progress (default: 24, 0 disables)",
     )
     parser.add_argument("--include-junk", action="store_true", help="Export junk sessions too")
-    parser.add_argument("--batch-size", type=int, default=20, help=f"Sessions per package, 1-{MAX_BATCH_SIZE}")
+    parser.add_argument(
+        "--batch-size", type=int, default=10, help=f"Sessions per package, 1-{MAX_BATCH_SIZE} (default: 10)"
+    )
     parser.add_argument("--dry-run", action="store_true", help="Statistics only, no export")
     parser.add_argument("--insecure", action="store_true", help="Do not verify the TLS certificate")
     args = parser.parse_args(argv)
@@ -289,8 +401,8 @@ def main(argv: list[str] | None = None) -> int:
 
     selected = [s for s in sessions if args.include_junk or s["category"] == WITH_DOCUMENT]
     print(f"\nExporting {len(selected)} sessions to {run_dir}")
-    missing, incomplete = export_packages(client, selected, run_dir, args.batch_size)
-    write_report(run_dir, sessions, fresh, missing, incomplete)
+    missing, incomplete, broken = export_packages(client, selected, run_dir, args.batch_size)
+    write_report(run_dir, sessions, fresh, broken, missing, incomplete)
 
     print(f"\nExported {len(selected) - len(missing)} of {len(selected)}. Report: {run_dir / 'report.json'}")
     if missing:
